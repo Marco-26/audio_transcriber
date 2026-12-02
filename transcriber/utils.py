@@ -14,5 +14,6 @@ def validate_path(audio_file_path):
     raise FileNotFoundError(f"The file '{audio_file_path}' does not exist or is not a file.")
 
   mime = magic.from_file(audio_file_path, mime=True)
-  if mime != 'audio/mpeg':
+  # libmagic reports mp4/m4a containers as video/mp4 even when they only hold audio
+  if not (mime.startswith('audio/') or mime == 'video/mp4'):
     raise ValueError(f"Only audio files are allowed")

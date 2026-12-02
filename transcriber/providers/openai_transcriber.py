@@ -1,8 +1,9 @@
 import os
-import shutil
+import glob
 import logging
+import subprocess
+import tempfile
 from openai import OpenAI
-from pydub import AudioSegment
 from transcriber import BaseTranscriber 
 from transcriber.utils import validate_path
 from transcriber.constants import MAX_CONCURRENT_TRANSCRIPTIONS, LOG_TAG_OPENAI
@@ -11,8 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 
 class OpenAITranscriber(BaseTranscriber):
-  MAX_CHUNK_LENGTH_IN_MS = 10 * 60 * 1000
-  OUTPUT_CHUNKS_FOLDER_PATH = "output_chunks"
+  MAX_CHUNK_LENGTH_IN_SECONDS = 10 * 60
   
   def __init__(self, api_key):
     if not api_key:
@@ -39,32 +39,23 @@ class OpenAITranscriber(BaseTranscriber):
     logging.info(f"{LOG_TAG_OPENAI} Finished transcribing single chunk.")
     return transcript
 
-  def __split_audio(self, audio):
-    logging.info(f"{LOG_TAG_OPENAI} Splitting audio into smaller chunks...")
-    audio_chunks = [audio[i:i + self.MAX_CHUNK_LENGTH_IN_MS] for i in range(0, len(audio), self.MAX_CHUNK_LENGTH_IN_MS)]
-    logging.info(f"{LOG_TAG_OPENAI} Audio split into {len(audio_chunks)} chunks.")
-    return audio_chunks
-
-  def __generate_chunk_files(self, audio_chunks):
-    logging.info(f"{LOG_TAG_OPENAI} Generating temporary chunk files...")
-    chunk_file_paths = []
-
-    if not os.path.exists(self.OUTPUT_CHUNKS_FOLDER_PATH):
-      os.makedirs(self.OUTPUT_CHUNKS_FOLDER_PATH)
-
-    for i, audio_chunk in enumerate(audio_chunks):
-      chunk_file_path = os.path.join(self.OUTPUT_CHUNKS_FOLDER_PATH, f"chunk_{i}.mp3")
-      audio_chunk.export(chunk_file_path, format="mp3")
-      chunk_file_paths.append(chunk_file_path)
-
-    logging.info(f"{LOG_TAG_OPENAI} Created {len(chunk_file_paths)} chunk files from the original audio.")
+  def __split_audio(self, audio_file_path, chunks_dir):
+    # ffmpeg streams the file, so memory stays flat for long recordings and any format (mp3, wav, m4a...) works.
+    # Mono 16 kHz 64 kbps keeps a 10-minute chunk around 5 MB, well under Whisper's 25 MB limit.
+    logging.info(f"{LOG_TAG_OPENAI} Splitting audio into {self.MAX_CHUNK_LENGTH_IN_SECONDS}s chunks...")
+    try:
+      subprocess.run(
+        ["ffmpeg", "-nostdin", "-loglevel", "error", "-i", audio_file_path,
+         "-vn", "-ac", "1", "-ar", "16000", "-b:a", "64k",
+         "-f", "segment", "-segment_time", str(self.MAX_CHUNK_LENGTH_IN_SECONDS),
+         os.path.join(chunks_dir, "chunk_%04d.mp3")],
+        check=True, capture_output=True, text=True,
+      )
+    except subprocess.CalledProcessError as e:
+      raise RuntimeError(f"ffmpeg could not read the audio file: {e.stderr.strip()}")
+    chunk_file_paths = sorted(glob.glob(os.path.join(chunks_dir, "chunk_*.mp3")))
+    logging.info(f"{LOG_TAG_OPENAI} Audio split into {len(chunk_file_paths)} chunks.")
     return chunk_file_paths
-
-  def __delete_chunks(self):
-    logging.info(f"{LOG_TAG_OPENAI} Deleting temporary chunk files...")
-    shutil.rmtree(self.OUTPUT_CHUNKS_FOLDER_PATH)
-    os.makedirs(self.OUTPUT_CHUNKS_FOLDER_PATH)
-    logging.info(f"{LOG_TAG_OPENAI} Temporary chunk files deleted.")
 
   def __threading_transcription(self, chunk_file_paths, language=None) -> str:
     if not chunk_file_paths:
@@ -75,30 +66,22 @@ class OpenAITranscriber(BaseTranscriber):
     logging.info(f"{LOG_TAG_OPENAI} Processing {len(chunk_file_paths)} chunks with {max_workers} concurrent workers...")
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
       results = list(pool.map(lambda chunk: self.__transcribe_single_chunk(chunk, language), chunk_file_paths))
-      
-    return "".join(results)
+
+    return " ".join(r.strip() for r in results if r.strip())
     
   def transcribe(self, audio_file_path, language=None) -> str:
     validate_path(audio_file_path)
 
     try:
-      logging.info(f"{LOG_TAG_OPENAI} Loading audio file: {audio_file_path}")
       if language:
         logging.info(f"{LOG_TAG_OPENAI} Using specified language: {language}")
       else:
         logging.info(f"{LOG_TAG_OPENAI} Auto-detecting language...")
-      
-      audio = AudioSegment.from_mp3(audio_file_path)
 
-      if len(audio) <= self.MAX_CHUNK_LENGTH_IN_MS:
-        return self.__transcribe_single_chunk(audio_file_path, language)
-      else:
-        audio_chunks = self.__split_audio(audio)
-        chunk_file_paths = self.__generate_chunk_files(audio_chunks)
-        
-        transcript = self.__threading_transcription(chunk_file_paths=chunk_file_paths, language=language)
-        self.__delete_chunks()
-        return transcript
+      # A private temp dir per call, so concurrent transcriptions never share or delete each other's chunks.
+      with tempfile.TemporaryDirectory(prefix="transcriber_chunks_") as chunks_dir:
+        chunk_file_paths = self.__split_audio(audio_file_path, chunks_dir)
+        return self.__threading_transcription(chunk_file_paths=chunk_file_paths, language=language)
     except Exception as e:
       logging.error(f"{LOG_TAG_OPENAI} An error occurred during transcription: {e}")
       raise RuntimeError(f"An error occurred during transcription: {e}")
